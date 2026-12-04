@@ -25,9 +25,10 @@ Differences (documented, not silent):
   - complex128 inputs are accepted and returned as complex128, but the
     transform itself is fp32-grade;
   - upsampfac defaults to None ("auto"; finufft's 0 is the same): 2.0
-    except for 3D types 1/2 at loose tolerances, which take 1.25 (the
-    policy and its MLX_NUFFT_UPSAMPFAC override are in nd.py); an
-    explicit 2.0 or 1.25 is honored; type 3 always runs sigma=1.25;
+    on small grids and in 1D, 1.25 or 1.5 for 2D/3D types 1/2 on large
+    grids, by tolerance, type and point density (the measured policy
+    and its MLX_NUFFT_UPSAMPFAC override are in nd.py); an explicit
+    value is honored; type 3 always runs sigma=1.25;
   - modeord=1 (FFT ordering) is not implemented (raises);
   - 1D/2D type 3 currently run as degenerate slices of the validated 3D
     type-3 kernel (functional; not speed-tuned).

@@ -94,54 +94,81 @@ OD_B = os.environ.get("MLX_NUFFT_OD_B")
 # Dim 1 has no axis cycle, and both paths run the direct axis-0 kernel.
 PAD_PATH = os.environ.get("MLX_NUFFT_PAD_PATH", "fused")
 
-# ---- default upsampling factor (upsampfac=None / "auto"). Measured on an
-# M5 Max at M=1e6 against CPU FINUFFT fp64 (v0.2.0 code): in 3D the
-# 2^3-fold smaller sigma=1.25 grid beats sigma=2 for type 2 at every eps
-# >= 1e-4 (128^3: 2.42x at 1e-2, 1.93x at 1e-3, 1.74x at 1e-4; 256^3:
-# 2.44x at 1e-3, 2.29x at 1e-4) and for type 1 at eps >= 1e-3 (2.12x /
-# 2.02x at 128^3 / 256^3), while at eps=1e-4 type 1 only pays on
-# 256^3-class grids (1.87x; 0.88x at 128^3); at eps <= 1e-5 the fp32 grid
-# at sigma=1.25 is floor-limited (~5e-5) and sigma=2 stays. 1D and 2D are
-# neutral or worse at sigma=1.25 and keep 2.0. The sigma=1.25 gain comes
-# from FFT and pad traffic, negligible on small grids, while its accuracy
-# penalty is largest there: at eps=1e-3 the (24, 20, 16) and (32, 32, 24)
-# grids land at 4.7e-3 against the harness gate of 4.2e-3 where 64^3
-# gives 3.8e-3 and 128^3 3.5e-3, so grids under UPSAMP_AUTO_MIN_MODES
-# modes keep 2.0 for both types. Where 1.25 is taken the error is 1.3x to
-# 1.6x sigma=2's at the same eps (the same eps grade). Point density rho,
-# the points per cell of the sigma=2 grid (P / (2^dim prod(N))), limits the
-# gain because the sigma=1.25 grid packs about four times more points per
-# cell and the spread contends. Measured on an M5 Max (v0.3.2 code, 3D
-# 96^3 to 192^3): type 1 at eps=1e-3 is 1.53x to 1.60x at rho=0.03 and
-# 1.10x to 1.45x at rho=0.1 but 0.95x to 0.96x at rho=0.15 on 128^3 and
-# larger and 0.67x at rho=1; type 2 at eps=1e-3 wins at every density
-# (1.15x to 1.89x); type 2 at eps=1e-4 is 1.26x to 1.38x at rho=0.2 and
-# 1.03x to 1.13x at rho=0.3 but 0.94x to 1.00x at rho=1. So type 1 takes
-# 1.25 only below UPSAMP_AUTO_T1_MAX_RHO, and type 2 below
-# UPSAMP_AUTO_EPS_T2_ANY_RHO only below UPSAMP_AUTO_T2_MAX_RHO. Callers
-# that pass no point count (P=None) get the low-density rule. The environment
-# variable MLX_NUFFT_UPSAMPFAC=auto|2.0|1.25 replaces the resolved default
-# (read when a plan resolves it; an explicit constructor argument wins
-# over it). The rule that fired is logged at DEBUG level.
-UPSAMP_AUTO_MIN_DIM = 3             # sigma=1.25 defaults only from this dim
-UPSAMP_AUTO_MIN_MODES = 2 ** 15     #   and only from this many modes
-UPSAMP_AUTO_EPS_T2 = 1e-4           # type 2: 1.25 at eps >= this
-UPSAMP_AUTO_EPS_T1 = 1e-3           # type 1: 1.25 at eps >= this, or
+# ---- default upsampling factor (upsampfac=None / "auto"). The policy
+# below is measured, not derived: harness/study_sigma_mid.py sweeps sigma in
+# {1.25, 1.5, 1.75, 2.0} over grid size, point density, eps and type, timing
+# each plan and checking it against CPU FINUFFT fp64, and the thresholds are
+# read off its table (M5 Max, v0.3.4; results/study_sigma_mid*.json). The
+# rule of thumb: a smaller sigma shrinks the fine grid (2^dim-fold from 2.0
+# to 1.25, 2.4-fold to 1.5 in 3D), which pays on large grids where the FFT
+# and pad traffic dominate, and costs a wider kernel, which the spread pays
+# for in proportion to the point density rho, the points per cell of the
+# sigma=2 grid (P / (2^dim prod(N))). The fp32 grid caps the width at 8 on
+# three full-band axes (sizing.W_MAX_FP32_LOWSIGMA_3D), so sigma=1.25 cannot
+# reach eps=1e-5 in 3D (4.5e-5 at w=8) while sigma=1.5 can (w=7 at 1e-5,
+# w=8 at 1e-6: errors 1.2x to 1.35x the sigma=2 result, the same eps grade).
+#
+# 3D (grids of at least UPSAMP_AUTO_MIN_MODES modes). sigma=1.25 keeps the
+# clauses measured for v0.3.0/v0.3.2 (type 2 at eps >= 1e-3 at any density
+# and at eps >= 1e-4 below rho 0.3: 1.15x to 2.4x; type 1 at eps >= 1e-3
+# below rho 0.1: 1.5x to 2.2x, and at eps >= 1e-4 on 256^3-class grids:
+# 2.3x; the error is 1.3x to 1.6x sigma=2's at the same eps). Where those
+# clauses left sigma=2, sigma=1.5 now takes over from UPSAMP_AUTO_MID_MIN_MODES
+# modes (64^3) under the same density limits: 256^3 at rho 0.01 runs 1.5x
+# to 1.7x faster at eps 1e-5 and 1e-6; 128^3 1.5x to 1.7x at rho 0.01, 1.15x
+# to 1.4x at rho 0.06 and 1.0x to 1.3x at rho 0.1 to 0.15 (type 2), 64^3
+# 1.1x to 1.35x; type 1 at eps=1e-4 on 128^3 1.3x to 1.6x. At rho >= 0.3
+# type 1 loses (0.85x on 128^3) and keeps 2.0; type 2 still gains 1.18x at
+# rho 0.3 on 128^3 but 0.9x to 1.05x there on 64^3 and 0.8x to 0.9x at rho
+# 1. Below 64^3 every sigma is within 10% of sigma=2 (32^3 and 48^3), so
+# nothing moves there. sigma=1.75 was within 4% of the better of its
+# neighbours everywhere. Very sparse point sets (rho 0.01) gain another
+# 1.25x from an explicit upsampfac=1.25 for type 1 at eps=1e-4 on 128^3
+# (2.0x against 1.6x) and at eps <= 1e-5 in 2D (1.5x against 1.3x, w=9/10);
+# the policy does not chase them, the crossover with rho is unmeasured.
+#
+# 2D (grids of at least UPSAMP_AUTO_MIN_MODES_2D modes, 1024^2): the kernel
+# width cap is 10 on two axes, so sigma=1.25 reaches every eps, and the
+# type-2 gather is cheap at any width: type 2 takes 1.25 at every density
+# measured (rho 0.01 to 1: 1.2x to 1.5x on 1024^2 and 2048^2, 1.3x on 4096^2;
+# rho 2 to 4 on 1024^2: 1.1x; errors 1.5x sigma=2's at eps=1e-3, 1.2x at
+# 1e-4, 1.0x to 1.35x at 1e-5 and 1e-6, where the 2D fp32 floor of 2e-5 to
+# 8e-5 dominates both). Type 1
+# takes 1.25 at eps >= 1e-4 (1.5x to 1.7x below rho 0.1, 1.05x to 1.3x at
+# rho 0.3, neutral at 0.6) and 1.5 at tighter eps (1.3x to 1.5x below rho
+# 0.1, 1.05x to 1.2x at 0.3, 0.9x to 1.1x at rho 0.6 to 1), both below
+# UPSAMP_AUTO_T1_MAX_RHO_2D; sigma=1.25 at eps <= 1e-5 spreads at w=9/10
+# and collapses with density (0.5x at rho 0.3). 512^2 and 256^2 are within
+# 15% of sigma=2 whichever way and keep 2.0; on 4096^2 the sigma=1.5 FFT
+# length 6144 runs through the four-step path and gains only 1.1x. 1D keeps
+# 2.0. The environment variable MLX_NUFFT_UPSAMPFAC=auto|<number> replaces
+# the resolved default (read when a plan resolves it; an explicit
+# constructor argument wins over it). The rule that fired is logged at
+# DEBUG level.
+UPSAMP_AUTO_MIN_DIM = 2             # 1D keeps 2.0
+UPSAMP_AUTO_MIN_MODES = 2 ** 15     # 3D: sigma < 2 only from this many modes
+UPSAMP_AUTO_MID_MIN_MODES = 2 ** 18 # 3D: sigma=1.5 only from this many modes
+UPSAMP_AUTO_MIN_MODES_2D = 2 ** 20  # 2D: sigma < 2 only from this many modes
+UPSAMP_AUTO_EPS_T2 = 1e-4           # 3D type 2: 1.25 at eps >= this
+UPSAMP_AUTO_EPS_T1 = 1e-3           # 3D type 1: 1.25 at eps >= this, or
 UPSAMP_AUTO_EPS_T1_BIG = 1e-4       #   at eps >= this on a grid of
 UPSAMP_AUTO_T1_BIG_MODES = 2 ** 24  #   at least this many modes (256^3)
-UPSAMP_AUTO_T1_MAX_RHO = 0.1        # type 1: 1.25 only below this density
-UPSAMP_AUTO_EPS_T2_ANY_RHO = 1e-3   # type 2: 1.25 at any density from here;
-UPSAMP_AUTO_T2_MAX_RHO = 0.3        #   below it, only under this density
+UPSAMP_AUTO_T1_MAX_RHO = 0.1        # 3D type 1: sigma < 2 only below this
+UPSAMP_AUTO_EPS_T2_ANY_RHO = 1e-3   # 3D type 2: 1.25 at any density from here;
+UPSAMP_AUTO_T2_MAX_RHO = 0.3        #   below it, sigma < 2 only under this
+UPSAMP_AUTO_EPS_T1_2D = 1e-4        # 2D type 1: 1.25 at eps >= this, else 1.5
+UPSAMP_AUTO_T1_MAX_RHO_2D = 0.5     # 2D type 1: sigma < 2 only below this
 UPSAMP_AUTO_LOW = 1.25
+UPSAMP_AUTO_MID = 1.5
 UPSAMP_AUTO_HIGH = 2.0
 UPSAMP_ENV = "MLX_NUFFT_UPSAMPFAC"
 
 
 def _resolve_upsampfac(upsampfac, dim, nufft_type, eps, n_modes, P=None):
-    """(upsampfac, rule) for a plan: an explicit value as given (float);
+    """(upsampfac, rule) for an ND type-1/2 plan. An explicit value wins;
     None, "auto" and finufft's 0 sentinel take MLX_NUFFT_UPSAMPFAC when it
     names a value, else the policy above, with P the number of nonuniform
-    points (None: low density). rule names what decided."""
+    points (None: the low-density rule)."""
     if upsampfac not in (None, "auto", 0, 0.0):
         return float(upsampfac), "explicit"
     env = os.environ.get(UPSAMP_ENV, "auto").strip().lower()
@@ -149,31 +176,48 @@ def _resolve_upsampfac(upsampfac, dim, nufft_type, eps, n_modes, P=None):
         try:
             return float(env), f"{UPSAMP_ENV}={env}"
         except ValueError:
-            raise ValueError(f"{UPSAMP_ENV} must be auto, 2.0 or 1.25, "
-                             f"got {env!r}") from None
-    if dim < UPSAMP_AUTO_MIN_DIM:
-        return UPSAMP_AUTO_HIGH, "dim < UPSAMP_AUTO_MIN_DIM"
-    if int(np.prod(n_modes)) < UPSAMP_AUTO_MIN_MODES:
-        return UPSAMP_AUTO_HIGH, "prod(n_modes) < UPSAMP_AUTO_MIN_MODES"
-    rho = (0.0 if P is None
-           else float(P) / (2.0 ** dim * float(np.prod(n_modes))))
-    if nufft_type == 2:
-        if eps >= UPSAMP_AUTO_EPS_T2_ANY_RHO:
-            return UPSAMP_AUTO_LOW, "type 2, eps >= UPSAMP_AUTO_EPS_T2_ANY_RHO"
-        if eps >= UPSAMP_AUTO_EPS_T2 and rho < UPSAMP_AUTO_T2_MAX_RHO:
-            return UPSAMP_AUTO_LOW, ("type 2, eps >= UPSAMP_AUTO_EPS_T2, "
-                                     "rho < UPSAMP_AUTO_T2_MAX_RHO")
-        return UPSAMP_AUTO_HIGH, "type 2, eps or density above the thresholds"
-    if rho >= UPSAMP_AUTO_T1_MAX_RHO:
-        return UPSAMP_AUTO_HIGH, "type 1, rho >= UPSAMP_AUTO_T1_MAX_RHO"
-    if eps >= UPSAMP_AUTO_EPS_T1:
-        return UPSAMP_AUTO_LOW, "type 1, eps >= UPSAMP_AUTO_EPS_T1"
-    if (eps >= UPSAMP_AUTO_EPS_T1_BIG
-            and int(np.prod(n_modes)) >= UPSAMP_AUTO_T1_BIG_MODES):
-        return UPSAMP_AUTO_LOW, ("type 1, eps >= UPSAMP_AUTO_EPS_T1_BIG on "
-                                 ">= UPSAMP_AUTO_T1_BIG_MODES modes")
-    return UPSAMP_AUTO_HIGH, "type 1, eps below the sigma=1.25 thresholds"
-
+            raise ValueError(f"{UPSAMP_ENV} must be auto or a number such "
+                             f"as 2.0, 1.5 or 1.25, got {env!r}") from None
+    modes = int(np.prod(n_modes))
+    rho = 0.0 if P is None else float(P) / (2.0 ** dim * float(modes))
+    if dim == 3:
+        if modes < UPSAMP_AUTO_MIN_MODES:
+            return UPSAMP_AUTO_HIGH, "3D, prod(n_modes) < UPSAMP_AUTO_MIN_MODES"
+        mid = (UPSAMP_AUTO_MID if modes >= UPSAMP_AUTO_MID_MIN_MODES
+               else UPSAMP_AUTO_HIGH)
+        if nufft_type == 2:
+            if eps >= UPSAMP_AUTO_EPS_T2_ANY_RHO:
+                return UPSAMP_AUTO_LOW, ("3D type 2, eps >= "
+                                         "UPSAMP_AUTO_EPS_T2_ANY_RHO")
+            if rho >= UPSAMP_AUTO_T2_MAX_RHO:
+                return UPSAMP_AUTO_HIGH, "3D type 2, rho >= UPSAMP_AUTO_T2_MAX_RHO"
+            if eps >= UPSAMP_AUTO_EPS_T2:
+                return UPSAMP_AUTO_LOW, ("3D type 2, eps >= UPSAMP_AUTO_EPS_T2, "
+                                         "rho < UPSAMP_AUTO_T2_MAX_RHO")
+            return mid, ("3D type 2, eps < UPSAMP_AUTO_EPS_T2, rho < "
+                         "UPSAMP_AUTO_T2_MAX_RHO: 1.5 from "
+                         "UPSAMP_AUTO_MID_MIN_MODES modes")
+        if rho >= UPSAMP_AUTO_T1_MAX_RHO:
+            return UPSAMP_AUTO_HIGH, "3D type 1, rho >= UPSAMP_AUTO_T1_MAX_RHO"
+        if eps >= UPSAMP_AUTO_EPS_T1:
+            return UPSAMP_AUTO_LOW, "3D type 1, eps >= UPSAMP_AUTO_EPS_T1"
+        if eps >= UPSAMP_AUTO_EPS_T1_BIG and modes >= UPSAMP_AUTO_T1_BIG_MODES:
+            return UPSAMP_AUTO_LOW, ("3D type 1, eps >= UPSAMP_AUTO_EPS_T1_BIG "
+                                     "on >= UPSAMP_AUTO_T1_BIG_MODES modes")
+        return mid, ("3D type 1, eps below the sigma=1.25 thresholds, rho < "
+                     "UPSAMP_AUTO_T1_MAX_RHO: 1.5 from UPSAMP_AUTO_MID_MIN_MODES "
+                     "modes")
+    if dim == 2:
+        if modes < UPSAMP_AUTO_MIN_MODES_2D:
+            return UPSAMP_AUTO_HIGH, "2D, prod(n_modes) < UPSAMP_AUTO_MIN_MODES_2D"
+        if nufft_type == 2:
+            return UPSAMP_AUTO_LOW, "2D type 2 on >= UPSAMP_AUTO_MIN_MODES_2D modes"
+        if rho >= UPSAMP_AUTO_T1_MAX_RHO_2D:
+            return UPSAMP_AUTO_HIGH, "2D type 1, rho >= UPSAMP_AUTO_T1_MAX_RHO_2D"
+        if eps >= UPSAMP_AUTO_EPS_T1_2D:
+            return UPSAMP_AUTO_LOW, "2D type 1, eps >= UPSAMP_AUTO_EPS_T1_2D"
+        return UPSAMP_AUTO_MID, "2D type 1, eps < UPSAMP_AUTO_EPS_T1_2D"
+    return UPSAMP_AUTO_HIGH, "dim < UPSAMP_AUTO_MIN_DIM"
 
 def _linearize(idx_names, dims):
     """MSL expression linearizing C-order indices idx_names over dims."""

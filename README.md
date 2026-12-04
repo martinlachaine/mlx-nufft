@@ -137,13 +137,18 @@ the bridge is built.
 
 - Computation is fp32-grade (crit64): `eps` below 1e-6 clamps with a warning;
   complex128 inputs are accepted and returned but transformed at fp32 grade.
-- Types 1 and 2 in 3D default to upsampling factor 1.25 on grids of at least
-  32768 modes when `eps` is 1e-4 or looser (type 2) or 1e-3 or looser (type 1,
-  and 1e-4 on grids of 2^24 modes or more), provided the points are sparse
-  enough: fewer than 0.1 per cell of the sigma-2 grid for type 1, and fewer
-  than 0.3 for type 2 at eps=1e-4. At low density this runs up to about 2x
-  faster with an achieved error 1.5 to 1.7 times the sigma-2 result, in the
-  same eps bracket. Pass `upsampfac=2.0` to keep the finufft default.
+- Types 1 and 2 in 2D and 3D default to an upsampling factor below 2 on
+  large grids, chosen by tolerance, transform type and point density from a
+  measured table (`harness/study_sigma_mid.py`; the rule is in `nd.py`). In 3D
+  from 32768 modes: 1.25 at `eps` of 1e-3 and looser (type 1 only below 0.1
+  points per cell of the sigma-2 grid), 1.25 for type 2 at 1e-4 below 0.3
+  points per cell and for type 1 at 1e-4 on 2^24 modes or more, and 1.5 at
+  tighter tolerances from 2^18 modes under the same density limits. In 2D
+  from 2^20 modes: type 2 takes 1.25; type 1 takes 1.25 at 1e-4 and looser and
+  1.5 at tighter tolerances, below 0.5 points per cell. Against sigma 2 this
+  runs 1.2x to 2.3x faster with an achieved error within 1.6x of the sigma-2
+  result at the same `eps` (within 1.35x where 1.5 is chosen). Pass
+  `upsampfac=2.0` to keep the finufft default.
 - Type 3 runs at upsampling factor 1.25 with the kernel width capped at 8 on
   full 3D grids (FINUFFT's single-precision rule), so its achievable error is
   about 5e-5 for `eps` at or below 1e-5, in line with single-precision FINUFFT.

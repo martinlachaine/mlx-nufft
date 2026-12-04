@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.4 - 2026-12-04
+
+- The default upsampling factor of the 2D and 3D type-1/2 plans comes from a measured table (`harness/study_sigma_mid.py`, M5 Max, errors against fp64 FINUFFT; `harness/STUDY_SIGMA_MID_v0.3.4.md`). In 3D, sigma=1.5 replaces 2.0 at eps 1e-5 and tighter, and for type 1 at 1e-4 below 2^24 modes, from 64^3 under the existing density limits: 256^3 at low density 1.5x to 1.7x faster, 128^3 1.15x to 1.7x, 64^3 1.1x to 1.35x, with errors within 1.35x of the sigma=2 result at the same eps.
+- 2D plans from 2^20 modes leave sigma=2: type 2 takes 1.25 at every density measured (1.1x to 1.5x), type 1 takes 1.25 at eps 1e-4 and looser and 1.5 below it, under 0.5 points per cell (1.05x to 1.7x). Smaller grids, 1D, type 3 and dense 3D cases keep their previous defaults.
+- `MLX_NUFFT_UPSAMPFAC` accepts any upsampling factor.
+
 ## v0.3.3 - 2026-10-17
 
 - Type-1 tile spread in 2D and 3D accumulates in int32 fixed point with native integer atomics instead of a float CAS loop (`MLX_NUFFT_OD_ACC=cas` restores it). M5 Max, density 1, eps 1e-5: 3D 96^3 with 7.1M points 17.6 ms to 8.4 ms, 2D 1024^2 with 4.2M points 2.8 ms to 2.4 ms. Error against fp64 FINUFFT unchanged at eps 1e-5 and 7 to 20% higher at eps 1e-6 (`harness/test_od_acc.py`).
